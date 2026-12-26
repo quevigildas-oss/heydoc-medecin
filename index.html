@@ -158,6 +158,12 @@
      STACK   : Claude API (validation prescription) + Supabase
      STATUS  : Migration Notion → Supabase complète
      CHANGELOG:
+       V4.32 — 2026-12-26 : SÉCURITÉ — fin du proxy Supabase générique /api/db (clé partagée
+              x-dokita-key publique = lecture/écriture anonyme de toutes les tables). Toutes les
+              lectures/écritures passent par heydoc-mu /api/medecin (JWT médecin + RBAC
+              propriétaire). Suppression /api/db, /api/save, /api/notion. XSS : escHtml échappe
+              aussi les guillemets, escJs() pour les handlers inline, consultation_id échappé
+              dans le dashboard.
        V4.30 — 2026-07-03 : DÉSACTIVATION payout médecin automatique après validation
               d'ordonnance (bloc conservé en commentaire). Motifs : PAYOUT_SECRET vide
               côté client (401 systématique — le payout n'a jamais fonctionné), secret
@@ -655,11 +661,12 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:'DM San
 var VIDEO_URL = 'https://heydoc-medecin.vercel.app/api/video';
 var DAILY_ROOM = null; // room active
 // ══════════════════════════════
-var DB_URL     = 'https://heydoc-medecin.vercel.app/api/db';
 var PAYOUT_SECRET = ''; // Injecté via Vercel env NEXT_PUBLIC_PAYOUT_SECRET — service-to-service
 var API_URL    = 'https://heydoc-mu.vercel.app/api';
-var SAVE_URL   = 'https://heydoc-medecin.vercel.app/api/save';
 var SEARCH_MED = 'https://heydoc-medecin.vercel.app/api/search-med';
+// ⚠️ DOKITA_KEY est publique (livrée à tout visiteur) : elle ne protège que les endpoints
+// sans données patient (rag, claude, search-med, video). Toute donnée Supabase passe par
+// API_URL/medecin avec le JWT médecin — ne JAMAIS réintroduire de proxy DB derrière cette clé.
 var DOKITA_KEY = 'dk-2026-prod-x9f7m';
 
 // ── HELPERS JWT ──
@@ -686,42 +693,32 @@ async function fetchAPI(url,options){
   return r;
 }
 
-// Helper générique GET Supabase via /api/db
-async function dbGet(table, params) {
-  var url = DB_URL + '?table=' + table;
+// ── Accès données : heydoc-mu /api/medecin (JWT médecin + contrôle propriétaire côté serveur) ──
+// V4.32 : remplace dbGet/dbPatch/dbInsert (proxy /api/db générique, supprimé).
+async function medecinAPI(method, action, params, body) {
+  var url = API_URL + '/medecin?action=' + encodeURIComponent(action);
   if (params) {
     Object.keys(params).forEach(function(k) {
-      url += '&' + k + '=' + encodeURIComponent(params[k]);
+      url += '&' + encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
     });
   }
-  var r = await fetch(url, { headers: { 'x-dokita-key': DOKITA_KEY } });
-  if (!r.ok) throw new Error('DB GET ' + r.status);
-  return await r.json();
+  var opts = { method: method };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  var r = await fetchAPI(url, opts);
+  var data = null;
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error('API ' + action + ' ' + r.status + (data && data.error ? ' — ' + data.error : ''));
+  return data;
 }
-
-// Helper générique PATCH Supabase via /api/db
-async function dbPatch(table, id, body) {
-  var url = DB_URL + '?table=' + table + '&id=' + id;
-  var r = await fetch(url, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', 'x-dokita-key': DOKITA_KEY },
-    body: JSON.stringify(body)
-  });
-  if (!r.ok) throw new Error('DB PATCH ' + r.status);
-  return await r.json();
-}
-
-// Helper générique INSERT Supabase via /api/db
-async function dbInsert(table, body) {
-  var url = DB_URL + '?table=' + table;
-  var r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-dokita-key': DOKITA_KEY },
-    body: JSON.stringify(body)
-  });
-  if (!r.ok) throw new Error('DB INSERT ' + r.status);
-  return await r.json();
-}
+function asRows(data) { return Array.isArray(data) ? data : (data && Array.isArray(data.data) ? data.data : (data ? [data] : [])); }
+function apiConsultations()               { return medecinAPI('GET', 'consultations').then(asRows); }
+function apiExamens(consultId)            { return medecinAPI('GET', 'examens', { consultation_id: consultId }).then(asRows); }
+function apiOrdonnance(consultId)         { return medecinAPI('GET', 'ordonnance', { consultation_id: consultId }).then(asRows); }
+function apiPatientByPid(pid)             { return medecinAPI('GET', 'patient_by_pid', { patient_id: pid }).then(asRows); }
+function apiPatchConsultation(id, body)   { return medecinAPI('PATCH', 'consultation', { id: id }, body); }
+function apiPatchPatient(id, body)        { return medecinAPI('PATCH', 'patient', { id: id }, body); }
+function apiInsertExamen(body)            { return medecinAPI('POST', 'examen', null, body); }
+function apiInsertOrdonnance(body)        { return medecinAPI('POST', 'ordonnance', null, body); }
 
 // ══════════════════════════════
 // BDD PATIENTS — Supabase
@@ -740,7 +737,7 @@ async function chargerDossierPatient(nomPatient, patientId) {
     var data=await r.json();
     var rows=Array.isArray(data)?data:(data.data||[]);
     // Le endpoint retourne les documents — on a besoin du profil patient depuis la consultation
-    // Charger le profil patient via DB_URL (données non sensibles)
+    // Charger le profil patient (RBAC serveur : patient lié au médecin)
     var rP=await fetchAPI(API_URL+'/medecin?action=patient_by_pid&patient_id='+encodeURIComponent(CUR_DOS&&CUR_DOS.patient&&CUR_DOS.patient.patientId||patientId));
     var dP=await rP.json();
     var pRows=Array.isArray(dP)?dP:(dP.data||[]);
@@ -776,7 +773,7 @@ async function mettreAJourDossierPatient(updates) {
   if (updates.traitements !== undefined) body.traitements_reguliers = updates.traitements;
   if (updates.ordonnances !== undefined) body.ordonnances = updates.ordonnances;
   try {
-    await dbPatch('patients', PATIENT_DOSSIER.supabaseId, body);
+    await apiPatchPatient(PATIENT_DOSSIER.supabaseId, body);
     return true;
   } catch (e) { return false; }
 }
@@ -1040,7 +1037,7 @@ async function updateDossier(supabaseId, fields){
   if(fields.notifPatientEnvoyee!==undefined) body.notif_patient_envoyee=fields.notifPatientEnvoyee;
   body.updated_at=new Date().toISOString();
   try{
-    await dbPatch('consultations',supabaseId,body);
+    await apiPatchConsultation(supabaseId,body);
     return true;
   }catch(e){
     toast('⚠️ Supabase: '+e.message.slice(0,60));
@@ -1728,7 +1725,7 @@ function renderDossiers(){
       '</div>'+
       '<div class="dcard-symp">'+escHtml((d.symptomes||'').slice(0,150))+'</div>'+
       '<div class="dcard-foot">'+
-        '<span class="dcard-id">'+d.id+'</span>'+
+        '<span class="dcard-id">'+escHtml(d.id)+'</span>'+
         '<span style="font-size:12px;color:var(--text3)">Ouvrir →</span>'+
       '</div>';
     el.onclick=function(){openDos(d.supabaseId);};
@@ -1793,8 +1790,7 @@ function openDos(supabaseId){
 
   // Si dossier en_attente_examen → vérifier si tous les examens obligatoires sont faits
   if(CUR_DOS.statut==='en_attente_examen'&&CUR_DOS.supabaseId){
-    dbGet('examens',{filter:'consultation_id=eq.'+CUR_DOS.supabaseId}).then(function(rows){
-      rows=Array.isArray(rows)?rows:(rows.data||[]);
+    apiExamens(CUR_DOS.supabaseId).then(function(rows){
       if(!rows.length)return;
       var obligatoires=rows.filter(function(e){return e.obligatoire;});
       var tousReçus=obligatoires.length>0&&obligatoires.every(function(e){
@@ -1804,7 +1800,7 @@ function openDos(supabaseId){
         dbg('Tous les examens obligatoires reçus → EXAMENS_REQUIS=false');
         EXAMENS_REQUIS=false;
         // PATCH statut consultation → en_cours
-        dbPatch('consultations',CUR_DOS.supabaseId,{statut:'en_cours'}).then(function(){
+        apiPatchConsultation(CUR_DOS.supabaseId,{statut:'en_cours'}).then(function(){
           CUR_DOS.statut='en_cours';
           dbg('Statut consultation → en_cours');
           renderConsult();
@@ -1879,7 +1875,7 @@ async function chargerDocsPatient(){
           '<div style="font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'+escHtml(doc.nom||'Document')+'</div>'+
           '<div style="font-size:10px;color:var(--text3);margin-top:2px;">'+dateAff+(doc.valeur?' · '+escHtml(doc.valeur):'')+'</div>'+
         '</div>'+
-        (hasFile?'<div onclick="voirDocPro(\''+doc.id+'\',\''+escHtml(doc.mime_type||'image/jpeg')+'\')" style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(0,200,150,.1);border:1px solid rgba(0,200,150,.25);border-radius:6px;padding:2px 8px;cursor:pointer;flex-shrink:0;">Voir</div>':'')+
+        (hasFile?'<div onclick="voirDocPro(\''+escHtml(escJs(doc.id))+'\',\''+escHtml(escJs(doc.mime_type||'image/jpeg'))+'\')" style="font-size:11px;font-weight:700;color:var(--accent);background:rgba(0,200,150,.1);border:1px solid rgba(0,200,150,.25);border-radius:6px;padding:2px 8px;cursor:pointer;flex-shrink:0;">Voir</div>':'')+
       '</div>';
     }).join('');
     list.innerHTML=html;
@@ -2086,7 +2082,7 @@ function appliquerEtatToggle(){
           var reçu=statut==='resultat_recu';
           var obl=ex.obligatoire;
           var exId=ex.id;
-          var exNom=ex.type_examen.replace(/'/g,"\\'").replace(/"/g,'&quot;');
+          var exNom=escHtml(escJs(ex.type_examen));
           html+=
             '<div style="background:var(--bg);border:1px solid '+(reçu?'rgba(0,200,150,.3)':obl?'rgba(239,68,68,.2)':'var(--border)')+';border-radius:10px;padding:10px 12px;margin-bottom:8px;">'+
               '<div style="display:flex;align-items:center;gap:6px;">'+
@@ -2094,8 +2090,8 @@ function appliquerEtatToggle(){
                 '<div style="font-size:12px;font-weight:700;color:var(--text);flex:1;">'+escHtml(ex.type_examen)+'</div>'+
                 '<span style="font-size:10px;font-weight:700;color:'+(reçu?'var(--accent)':'#F59E0B')+';white-space:nowrap;margin-right:4px;">'+(reçu?'✅ Reçu':'⏳ En attente')+'</span>'+
                 (!dossiersVerrouille?
-                  '<button onclick="editExam(\''+exId+'\',\''+exNom+'\','+obl+')" style="background:rgba(99,102,241,.12);border:1px solid rgba(99,102,241,.3);border-radius:6px;width:26px;height:26px;font-size:12px;cursor:pointer;color:#818cf8;flex-shrink:0;">✏️</button>'+
-                  '<button onclick="deleteExam(\''+exId+'\')" style="background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.25);border-radius:6px;width:26px;height:26px;font-size:12px;cursor:pointer;color:#ef4444;flex-shrink:0;">×</button>'
+                  '<button onclick="editExam(\''+escHtml(escJs(exId))+'\',\''+exNom+'\','+(obl?'true':'false')+')" style="background:rgba(99,102,241,.12);border:1px solid rgba(99,102,241,.3);border-radius:6px;width:26px;height:26px;font-size:12px;cursor:pointer;color:#818cf8;flex-shrink:0;">✏️</button>'+
+                  '<button onclick="deleteExam(\''+escHtml(escJs(exId))+'\')" style="background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.25);border-radius:6px;width:26px;height:26px;font-size:12px;cursor:pointer;color:#ef4444;flex-shrink:0;">×</button>'
                 :'')+
               '</div>'+
               (ex.resultat?renderResultatExamen(ex,CUR_DOS&&CUR_DOS.patient&&CUR_DOS.patient.patientId||''):'')+ 
@@ -3105,8 +3101,7 @@ async function finaliser(nouveauStatut){
   if(EXAMENS_REQUIS && examens && examens.trim()){
     try{
       // Vérifier si des examens existent déjà pour cette consultation
-      var existingExams=await dbGet('examens',{filter:'consultation_id=eq.'+CUR_DOS.supabaseId});
-      existingExams=Array.isArray(existingExams)?existingExams:(existingExams.data||[]);
+      var existingExams=await apiExamens(CUR_DOS.supabaseId);
       if(existingExams.length===0){
         var examensOMS=CUR_DOS.examensRecommandes||'';
         var lignes=examens.split(/[,\n]/).map(function(l){return l.trim();}).filter(function(l){return l.length>2;});
@@ -3123,7 +3118,8 @@ async function finaliser(nouveauStatut){
           };
         }).filter(function(e){return e.type_examen.length>2;});
         if(examensPayload.length>0){
-          await dbInsert('examens',examensPayload);
+          // /api/medecin?action=examen : un examen par appel ; patient_id/medecin_id dérivés côté serveur
+          for(var ei=0;ei<examensPayload.length;ei++){await apiInsertExamen(examensPayload[ei]);}
           dbg('✅ '+examensPayload.length+' examen(s) insérés dans Supabase');
         }
       } else {
@@ -3137,7 +3133,7 @@ async function finaliser(nouveauStatut){
     try{
       // statut ordonnance selon schéma Supabase
       var statutOrdonnance=nouveauStatut==='valide'||nouveauStatut==='valide_override'?'envoyee_patient':'brouillon';
-      await dbInsert('ordonnances',{
+      await apiInsertOrdonnance({
         consultation_id: CUR_DOS.supabaseId,
         patient_id: CUR_DOS.patient.patientId||'',
         patient_uuid: CUR_DOS.patient.patientUuid||null,
@@ -3579,7 +3575,7 @@ function filtrerSuggestionsExam(val){
   if(!matches.length){sug.style.display='none';return;}
   sug.style.display='block';
   sug.innerHTML=matches.map(function(e){
-    return '<div onclick="selectionnerExam(\''+e.replace(/'/g,"\\'")+'\')" style="padding:11px 14px;cursor:pointer;font-size:13px;color:#111827;border-bottom:1px solid #f3f4f6;" onmouseover="this.style.background=\'#f9fafb\'" onmouseout="this.style.background=\'#fff\'">'+escHtml(e)+'</div>';
+    return '<div onclick="selectionnerExam(\''+escHtml(escJs(e))+'\')" style="padding:11px 14px;cursor:pointer;font-size:13px;color:#111827;border-bottom:1px solid #f3f4f6;" onmouseover="this.style.background=\'#f9fafb\'" onmouseout="this.style.background=\'#fff\'">'+escHtml(e)+'</div>';
   }).join('');
 }
 
@@ -3750,32 +3746,41 @@ async function lancerRechercheAvancee(){
   var resEl=document.getElementById('searchResults');
   resEl.innerHTML='<div style="text-align:center;padding:20px;color:var(--text2);font-size:13px;"><span class="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></div>';
   try{
-    var filters=[];
-    if(nom)filters.push('nom_complet=ilike.*'+nom+'*');
-    if(ddn)filters.push('date_naissance=eq.'+ddn);
-    if(tel)filters.push('telephone=ilike.*'+tel+'*');
-    var patientsData=await dbGet('patients',{filter:filters.join('&'),limit:'20'});
-    var patients=Array.isArray(patientsData)?patientsData:(patientsData.data||[]);
-    if(!patients.length){
-      resEl.innerHTML='<div class="empty"><div class="empty-ico">🔍</div><div class="empty-txt">Aucun patient trouvé</div></div>';
-      return;
+    // V4.32 : la recherche ne porte plus sur toute la table patients (fuite de données) mais
+    // uniquement sur les patients ayant une consultation avec ce médecin (RBAC serveur).
+    var allConsults=await apiConsultations();
+    var norm=function(v){return String(v||'').toLowerCase();};
+    var candidats=allConsults.filter(function(c){return !nom||norm(c.patient_nom).indexOf(norm(nom))>=0;});
+    var patients=[];
+    if(ddn||tel){
+      var pids=[];
+      candidats.forEach(function(c){if(c.patient_id&&pids.indexOf(c.patient_id)<0)pids.push(c.patient_id);});
+      var fiches=await Promise.all(pids.slice(0,30).map(function(pid){
+        return apiPatientByPid(pid).then(function(r){return r[0]||null;}).catch(function(){return null;});
+      }));
+      patients=fiches.filter(function(p){
+        if(!p)return false;
+        if(ddn&&String(p.date_naissance||'').slice(0,10)!==ddn)return false;
+        if(tel&&String(p.telephone||'').replace(/\s/g,'').indexOf(tel.replace(/\s/g,''))<0)return false;
+        return true;
+      });
+      if(!patients.length){
+        resEl.innerHTML='<div class="empty"><div class="empty-ico">🔍</div><div class="empty-txt">Aucun patient trouvé</div></div>';
+        return;
+      }
     }
-    var patientUuids=patients.map(function(p){return p.id;});
-    var consultData=await dbGet('consultations',{filter:'medecin_id=eq.'+CUR_MED.supabaseId,limit:'100'});
-    var allConsults=Array.isArray(consultData)?consultData:(consultData.data||[]);
-    var matching=allConsults.filter(function(c){
-      return patientUuids.indexOf(c.patient_uuid)>=0
-        ||patients.some(function(p){return (p.patient_id)===c.patient_id;});
-    });
+    var matching=(ddn||tel)?candidats.filter(function(c){
+      return patients.some(function(p){return p.patient_id===c.patient_id||p.id===c.patient_uuid;});
+    }):candidats;
     if(!matching.length){
-      resEl.innerHTML='<div class="empty"><div class="empty-ico">📂</div><div class="empty-txt">Patient trouvé mais aucune consultation avec vous</div></div>';
+      resEl.innerHTML='<div class="empty"><div class="empty-ico">📂</div><div class="empty-txt">Aucun patient trouvé parmi vos consultations</div></div>';
       return;
     }
     var bmap={en_attente:'⏳',en_attente_examen:'🔬',en_cours:'📋',valide:'✅',cloture:'📁'};
     resEl.innerHTML=matching.map(function(c){
       var patInfo=patients.find(function(p){return p.id===c.patient_uuid||p.patient_id===c.patient_id;})||{};
       var dateStr=c.created_at?(new Date(c.created_at)).toLocaleDateString('fr-FR'):'';
-      return '<div class="search-result-item" onclick="ouvrirDepuisRecherche(\''+c.id+'\')">'+
+      return '<div class="search-result-item" onclick="ouvrirDepuisRecherche(\''+escHtml(escJs(c.id))+'\')">'+
         '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">'+
           '<span style="font-family:\'Syne\',sans-serif;font-size:13px;font-weight:700;color:var(--white);">'+escHtml(c.patient_nom||patInfo.nom_complet||'Patient')+'</span>'+
           '<span style="font-size:14px;">'+(bmap[c.statut]||'')+'</span>'+
@@ -3793,10 +3798,10 @@ function ouvrirDepuisRecherche(consultId){
   fermerRechercheAvancee();
   var d=DOSSIERS.find(function(x){return x.supabaseId===consultId;});
   if(d){openDos(consultId);return;}
-  dbGet('consultations',{filter:'id=eq.'+consultId,limit:'1'}).then(function(data){
-    var rows=Array.isArray(data)?data:(data.data||[]);
-    if(rows.length){
-      var parsed=parseDossierSupabase(rows[0]);
+  apiConsultations().then(function(rows){
+    var row=rows.find(function(c){return c.id===consultId;});
+    if(row){
+      var parsed=parseDossierSupabase(row);
       DOSSIERS.unshift(parsed);
       openDos(parsed.supabaseId);
     }
@@ -3809,8 +3814,7 @@ function ouvrirDepuisRecherche(consultId){
 function afficherOrdo(){
   var d=CUR_DOS;
   if(!d){toast('⚠️ Aucun dossier ouvert');return;}
-  dbGet('ordonnances',{filter:'consultation_id=eq.'+d.supabaseId,limit:'1'}).then(function(data){
-    var rows=Array.isArray(data)?data:(data.data||[]);
+  apiOrdonnance(d.supabaseId).then(function(rows){
     var html=buildOrdoHtml(d,rows.length?rows[0]:null);
     document.getElementById('ordoContent').innerHTML=html;
     document.getElementById('ordoOverlay').classList.add('on');
@@ -4447,7 +4451,11 @@ function terminerAppel() {
 // ══════════════════════════════
 // UTILS
 // ══════════════════════════════
-function escHtml(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+// escHtml : contexte texte ET attribut HTML (V4.32 : guillemets échappés).
+function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+// escJs : littéral de chaîne JS entre quotes. Dans un handler inline (onclick="f('...')"),
+// TOUJOURS composer escHtml(escJs(v)) : le navigateur décode les entités HTML avant d'exécuter le JS.
+function escJs(s){return String(s==null?'':s).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'\\"').replace(/</g,'\\x3c').replace(/>/g,'\\x3e').replace(/\r/g,'\\r').replace(/\n/g,'\\n').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');}
 function toast(msg){
   var t=document.createElement('div');t.className='toast';t.textContent=msg;
   document.body.appendChild(t);
@@ -4509,7 +4517,7 @@ function renderResultatExamen(ex, patId){
   // Bouton Voir le fichier
   if(patId){
     html+='<div style="display:flex;justify-content:flex-end;margin-bottom:6px;">'+
-      '<button onclick="voirFichierExamenPro(\''+ex.id+'\',\''+patId+'\')" style="font-size:10px;font-weight:700;color:var(--accent);background:rgba(0,200,150,.12);border:1px solid rgba(0,200,150,.3);border-radius:6px;padding:3px 10px;cursor:pointer;">👁️ Voir le fichier</button>'+
+      '<button onclick="voirFichierExamenPro(\''+escHtml(escJs(ex.id))+'\',\''+escHtml(escJs(patId))+'\')" style="font-size:10px;font-weight:700;color:var(--accent);background:rgba(0,200,150,.12);border:1px solid rgba(0,200,150,.3);border-radius:6px;padding:3px 10px;cursor:pointer;">👁️ Voir le fichier</button>'+
     '</div>';
   }
 
